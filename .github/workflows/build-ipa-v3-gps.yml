@@ -1,0 +1,501 @@
+name: Build QuietCamera V3 GPS IPA
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+    steps:
+      - name: Download source
+        uses: actions/checkout@v4
+
+      - name: Apply camera improvements and GPS tagging
+        run: |
+          python3 - <<'PYTHON'
+          from pathlib import Path
+
+          root = Path('QuietCamera')
+          paths = {name: root / (name + '.swift') for name in ('CameraController','CameraPreview','CameraView')}
+          files = {name: path.read_text(encoding='utf-8') for name,path in paths.items()}
+
+          def edit(name, before, after):
+              s = files[name]
+              n = s.count(before)
+              if n != 1:
+                  raise SystemExit(f'{name}: expected one anchor, found {n}: {before[:100]!r}. Source was not changed.')
+              files[name] = s.replace(before, after, 1)
+
+          # Keep the existing capture delegates, output settings, and photo-saving code.
+          edit('CameraController', '    @Published private(set) var currentDevice: AVCaptureDevice?', '''    @Published private(set) var currentDevice: AVCaptureDevice?
+              @Published var fastMode = true
+              @Published private(set) var queuedShot = false
+              private var requestInFlight = false
+
+              var canQueueShot: Bool {
+                  fastMode && wantsActive && state.isRunning && state.errorMessage == nil
+                      && (state.isBusy || requestInFlight) && !queuedShot
+              }
+          ''')
+          edit('CameraController', '''                self.state = newState
+                          self.pendingSave = newState.pendingSave
+                          if !newState.isBusy { self.endBackgroundTask() }''', '''                let wasBusy = self.state.isBusy
+                          self.state = newState
+                          self.pendingSave = newState.pendingSave
+                          if newState.isBusy || newState.errorMessage != nil || !newState.isRunning {
+                              self.requestInFlight = false
+                          }
+                          if !newState.isBusy { self.endBackgroundTask() }
+                          if !newState.isRunning || newState.errorMessage != nil || !self.wantsActive {
+                              self.queuedShot = false
+                          } else if wasBusy && !newState.isBusy && !newState.pendingSave && self.queuedShot {
+                              self.queuedShot = false
+                              self.capture()
+                          }''')
+          edit('CameraController', '''        wantsActive = false
+                  engine.setActive(false)''', '''        wantsActive = false
+                  queuedShot = false
+                  requestInFlight = false
+                  engine.setActive(false)''')
+          edit('CameraController', '''        guard wantsActive, state.isRunning, !state.isBusy, !pendingSave, !isRequestingMicrophone else { return }''', '''        if canQueueShot {
+                      queuedShot = true
+                      return
+                  }
+                  guard wantsActive, state.isRunning, !state.isBusy, !pendingSave,
+                        !requestInFlight, !isRequestingMicrophone else { return }''')
+          edit('CameraController', '''        engine.capture(rotationAngle: angle, audioExperimentEnabled: useAudioExperiment, livePhotoExperimentEnabled: livePhotoExperimentEnabled)''', '''        requestInFlight = true
+                  engine.capture(rotationAngle: angle, audioExperimentEnabled: useAudioExperiment,
+                                 livePhotoExperimentEnabled: livePhotoExperimentEnabled,
+                                 fastMode: fastMode)''')
+          edit('CameraController', '    func switchCamera() { engine.switchCamera() }', '''    func switchCamera() { engine.switchCamera() }
+
+              func focus(at point: CGPoint, deviceID: String) {
+                  guard wantsActive, state.isRunning, !state.isBusy,
+                        !requestInFlight, currentDevice?.uniqueID == deviceID else { return }
+                  engine.focus(at: point, expectedDeviceID: deviceID)
+              }
+
+              func setExposureBias(_ bias: Float) {
+                  guard wantsActive, state.isRunning, !state.isBusy,
+                        !requestInFlight, let deviceID = currentDevice?.uniqueID else { return }
+                  engine.setExposureBias(bias, expectedDeviceID: deviceID)
+              }''')
+          edit('CameraController', '    func capture(rotationAngle: CGFloat, audioExperimentEnabled: Bool, livePhotoExperimentEnabled: Bool) {', '''    func focus(at point: CGPoint, expectedDeviceID: String) {
+                  guard point.x.isFinite, point.y.isFinite else { return }
+                  queue.async {
+                      guard self.wantsActive, self.session.isRunning, !self.session.isInterrupted,
+                            !self.state.isBusy, let device = self.input?.device,
+                            device.uniqueID == expectedDeviceID else { return }
+                      let p = CGPoint(x: min(max(point.x, 0), 1), y: min(max(point.y, 0), 1))
+                      do {
+                          try device.lockForConfiguration()
+                          defer { device.unlockForConfiguration() }
+                          if device.isFocusPointOfInterestSupported && device.isFocusModeSupported(.autoFocus) {
+                              device.focusPointOfInterest = p
+                              device.focusMode = .autoFocus
+                          }
+                          if device.isExposurePointOfInterestSupported && device.isExposureModeSupported(.continuousAutoExposure) {
+                              device.exposurePointOfInterest = p
+                              device.exposureMode = .continuousAutoExposure
+                          }
+                          device.isSubjectAreaChangeMonitoringEnabled = true
+                      } catch { self.fail(error.localizedDescription) }
+                  }
+              }
+
+              func setExposureBias(_ bias: Float, expectedDeviceID: String) {
+                  guard bias.isFinite else { return }
+                  queue.async {
+                      guard self.wantsActive, self.session.isRunning, !self.session.isInterrupted,
+                            !self.state.isBusy, let device = self.input?.device,
+                            device.uniqueID == expectedDeviceID else { return }
+                      do {
+                          try device.lockForConfiguration()
+                          defer { device.unlockForConfiguration() }
+                          let value = min(max(bias, device.minExposureTargetBias), device.maxExposureTargetBias)
+                          device.setExposureTargetBias(value, completionHandler: nil)
+                      } catch { self.fail(error.localizedDescription) }
+                  }
+              }
+
+              func capture(rotationAngle: CGFloat, audioExperimentEnabled: Bool, livePhotoExperimentEnabled: Bool, fastMode: Bool) {''')
+          edit('CameraController', '            settings.photoQualityPrioritization = .quality', '''            // Full dimensions and compression stay unchanged. Preserve strict 48 MP tests.
+                      settings.photoQualityPrioritization = fastMode && !requires48MPBaseline && !livePhotoExperimentEnabled ? .balanced : .quality''')
+          # Ensure a rejected engine request does not leave the UI permanently locked.
+          edit('CameraController', '''                  !self.state.isBusy, self.pendingPhoto == nil else { self.publish(); return }''', '''                  !self.state.isBusy, self.pendingPhoto == nil else {
+                          if !self.state.isBusy { self.fail("Camera is not ready. Try again.") }
+                          else { self.publish() }
+                          return
+                      }''')
+          # Preview tap uses AVFoundation's coordinate conversion (including rotation/mirroring).
+          edit('CameraPreview', '    let isFrontCamera: Bool', '''    let isFrontCamera: Bool
+              let onFocus: (CGPoint, String) -> Void''')
+          edit('CameraPreview', '        view.isAccessibilityElement = false', '''        view.onFocus = onFocus
+                  view.addGestureRecognizer(UITapGestureRecognizer(target: view, action: #selector(PreviewView.focusTapped(_:))))
+                  view.isAccessibilityElement = false''')
+          edit('CameraPreview', '        uiView.isFrontCamera = isFrontCamera', '''        uiView.onFocus = onFocus
+                  uiView.isFrontCamera = isFrontCamera''')
+          edit('CameraPreview', '        private var cameraDevice: AVCaptureDevice?', '''        private var cameraDevice: AVCaptureDevice?
+                  var onFocus: ((CGPoint, String) -> Void)?
+                  private var focusBox: UIView?
+
+                  @objc func focusTapped(_ recognizer: UITapGestureRecognizer) {
+                      guard let device = cameraDevice, previewLayer.connection?.isActive == true,
+                            device.isFocusPointOfInterestSupported || device.isExposurePointOfInterestSupported else { return }
+                      let p = recognizer.location(in: self)
+                      let converted = previewLayer.captureDevicePointConverted(fromLayerPoint: p)
+                      guard converted.x.isFinite, converted.y.isFinite,
+                            (0...1).contains(converted.x), (0...1).contains(converted.y) else { return }
+                      onFocus?(converted, device.uniqueID)
+                      focusBox?.removeFromSuperview()
+                      let box = UIView(frame: CGRect(x: p.x - 35, y: p.y - 35, width: 70, height: 70))
+                      box.layer.borderColor = UIColor.systemYellow.cgColor
+                      box.layer.borderWidth = 1.5
+                      box.layer.cornerRadius = 5
+                      box.isUserInteractionEnabled = false
+                      addSubview(box)
+                      focusBox = box
+                      UIView.animate(withDuration: 0.25, delay: 0.8, options: [.beginFromCurrentState]) {
+                          box.alpha = 0
+                      } completion: { _ in box.removeFromSuperview() }
+                  }''')
+          edit('CameraView', '    @State private var pinchStartZoom: CGFloat?', '''    @State private var pinchStartZoom: CGFloat?
+              @State private var exposureBias: Double = 0''')
+          edit('CameraView', '''                isFrontCamera: camera.state.isFrontCamera
+                      )''', '''                isFrontCamera: camera.state.isFrontCamera,
+                          onFocus: { point, deviceID in
+                              camera.focus(at: point, deviceID: deviceID)
+                          }
+                      )''')
+          edit('CameraView', '''            needsNormalZoomClamp = false
+                  }
+                  .onChange(of: canZoom)''', '''            needsNormalZoomClamp = false
+                      exposureBias = 0
+                      camera.setExposureBias(0)
+                  }
+                  .onChange(of: canZoom)''')
+          # Exposure control replaces no existing zoom controls; sits at the left of preview.
+          edit('CameraView', '''            previewImage
+                      cameraSwitchButton''', '''            previewImage
+                      VStack {
+                          Spacer()
+                          HStack(spacing: 5) {
+                              Image(systemName: "sun.max")
+                                  .font(.system(size: 12))
+                              Slider(value: $exposureBias, in: -2...2, step: 0.1)
+                                  .frame(width: 95)
+                                  .tint(.yellow)
+                                  .onChange(of: exposureBias) { _, value in
+                                      camera.setExposureBias(Float(value))
+                                  }
+                              Text(String(format: "%+.1f", exposureBias))
+                                  .font(.system(size: 10, design: .monospaced))
+                          }
+                          .padding(7)
+                          .background(.black.opacity(0.60), in: Capsule())
+                          .disabled(!camera.state.isRunning || camera.state.isBusy)
+                          .padding(.leading, 10)
+                          .padding(.bottom, 45)
+                      }
+                      .frame(maxWidth: .infinity, alignment: .leading)
+                      cameraSwitchButton''')
+          # Put focus gesture on the preview image itself so zoom and focus don't steal controls.
+          edit('CameraView', '''            previewImage
+                      VStack {''', '''            previewImage.gesture(zoomGesture)
+                      VStack {''')
+          edit('CameraView', '''        .contentShape(Rectangle())
+                  .gesture(zoomGesture)
+                  .clipShape''', '''        .contentShape(Rectangle())
+                  .clipShape''')
+          edit('CameraView', '''            if camera.pendingSave {
+                          HStack {''', '''            HStack {
+                          Button {
+                              camera.fastMode.toggle()
+                          } label: {
+                              VStack(spacing: 4) {
+                                  Image(systemName: camera.fastMode ? "bolt.fill" : "camera")
+                                  Text(camera.fastMode ? "FAST" : "HQ")
+                                      .font(.system(size: 12, weight: .semibold))
+                              }
+                              .foregroundStyle(amber)
+                              .frame(width: 72, height: 64)
+                          }
+                          .buttonStyle(.plain)
+                          .disabled(camera.state.isBusy || camera.queuedShot || !camera.state.isRunning)
+                          Spacer()
+                      }
+                      if camera.pendingSave && !camera.state.isBusy {
+                          HStack {''')
+          edit('CameraView', '''                    if camera.state.isBusy {
+                                  ProgressView()
+                                      .tint(warmWhite)
+                                      .scaleEffect(1.15)
+                              }''', '''                    if camera.queuedShot {
+                                  Image(systemName: "checkmark")
+                                      .foregroundStyle(.black)
+                              } else if camera.state.isBusy && !camera.canQueueShot {
+                                  ProgressView()
+                                      .tint(warmWhite)
+                                      .scaleEffect(1.15)
+                              }''')
+          edit('CameraView', '''        cameraReadyForInteraction && !needsNormalZoomClamp''', '''        (cameraReadyForInteraction || camera.canQueueShot) && !needsNormalZoomClamp && !camera.queuedShot''')
+          # Physical rear telephoto lens: keep UI zoom relative to the wide lens.
+          edit('CameraController', '    var isFrontCamera = false', '''    var isFrontCamera = false
+              var isTelephoto = false
+              var hasTelephoto = false''')
+          edit('CameraController', '    @Published var fastMode = true', '''    @Published var fastMode = true
+              @Published private(set) var lensChangeInFlight = false''')
+          edit('CameraController', '        fastMode && wantsActive && state.isRunning && state.errorMessage == nil', '        fastMode && wantsActive && state.isRunning && state.errorMessage == nil && !lensChangeInFlight')
+          edit('CameraController', '              !requestInFlight, !isRequestingMicrophone else { return }', '              !requestInFlight, !lensChangeInFlight, !isRequestingMicrophone else { return }')
+          edit('CameraController', '    func switchCamera() { engine.switchCamera() }', '''    func switchCamera() {
+                  guard !lensChangeInFlight, !requestInFlight else { return }
+                  engine.switchCamera()
+              }''')
+          edit('CameraController', '''        guard factor.isFinite, wantsActive, state.isRunning, !state.isBusy,
+                        !pendingSave, !isRequestingMicrophone, let deviceID = currentDevice?.uniqueID else { return }
+                  engine.setZoomFactor(factor, expectedDeviceID: deviceID)''', '''        guard factor.isFinite, wantsActive, state.isRunning, !state.isBusy,
+                        !pendingSave, !requestInFlight, !lensChangeInFlight,
+                        !isRequestingMicrophone, let device = currentDevice else { return }
+                  let changesLens = device.position == .back && state.hasTelephoto
+                      && ((factor >= 1.995) != (device.deviceType == .builtInTelephotoCamera))
+                  if changesLens { lensChangeInFlight = true }
+                  engine.setZoomFactor(factor, expectedDeviceID: device.uniqueID) { [weak self] in
+                      if changesLens {
+                          Task { @MainActor [weak self] in self?.lensChangeInFlight = false }
+                      }
+                  }''')
+          edit('CameraController', '''        state.isFrontCamera = device.position == .front
+                  state.zoomFactor = device.videoZoomFactor
+                  state.isZoomed = state.zoomFactor > 1.001
+                  let range = zoomRange(for: device)
+                  state.minZoomFactor = range?.lowerBound ?? state.zoomFactor
+                  state.maxZoomFactor = range?.upperBound ?? state.zoomFactor
+                  state.systemRecommendedMaxZoomFactor = range.map { recommendedMaximumZoomFactor(for: device, within: $0) } ?? state.zoomFactor
+                  state.cameraName = "\\(state.isFrontCamera ? "前面カメラ" : "背面カメラ") · \\(zoomDescription(state.zoomFactor))"''', '''        state.isFrontCamera = device.position == .front
+                  state.isTelephoto = device.deviceType == .builtInTelephotoCamera && device.position == .back
+                  state.hasTelephoto = !state.isFrontCamera && AVCaptureDevice.default(.builtInTelephotoCamera, for: .video, position: .back) != nil
+                  let base: CGFloat = state.isTelephoto ? 2 : 1
+                  state.zoomFactor = base * device.videoZoomFactor
+                  state.isZoomed = device.videoZoomFactor > 1.001
+                  let range = zoomRange(for: device)
+                  state.minZoomFactor = state.hasTelephoto ? 1 : (range?.lowerBound ?? device.videoZoomFactor) * base
+                  let nativeLimit: CGFloat = state.hasTelephoto ? 2 : 1
+                  state.maxZoomFactor = max(nativeLimit, (range?.upperBound ?? device.videoZoomFactor) * base)
+                  state.systemRecommendedMaxZoomFactor = max(nativeLimit, (range.map { recommendedMaximumZoomFactor(for: device, within: $0) } ?? device.videoZoomFactor) * base)
+                  let lensName = state.isFrontCamera ? "FRONT" : (state.isTelephoto ? "TELE" : "WIDE")
+                  state.cameraName = "\\(lensName) · \\(zoomDescription(state.zoomFactor))"''')
+          edit('CameraController', '''    func setZoomFactor(_ factor: CGFloat, expectedDeviceID: String) {
+                  guard factor.isFinite else { return }
+                  queue.async {
+                      guard self.wantsActive, self.session.isRunning, !self.session.isInterrupted,
+                            self.state.isConfigured, !self.state.isBusy, self.pendingPhoto == nil,
+                            self.configurationRestorationError == nil,
+                            let device = self.input?.device, device.uniqueID == expectedDeviceID else { return }
+                      do {
+                          try device.lockForConfiguration()
+                          defer { device.unlockForConfiguration() }
+                          // Available limits can change, so read them again while holding the device lock.
+                          guard let range = self.zoomRange(for: device) else { return }
+                          let bounded = min(max(factor, range.lowerBound), range.upperBound)
+                          let normalized: CGFloat = bounded <= 1.005 ? 1 : (bounded * 100).rounded() / 100
+                          device.videoZoomFactor = min(max(normalized, range.lowerBound), range.upperBound)
+                          self.refreshCapabilities()
+                          self.publish()
+                      } catch {
+                          self.fail("ズームを変更できませんでした。もう一度お試しください。")
+                      }
+                  }
+              }''', '''    func setZoomFactor(_ factor: CGFloat, expectedDeviceID: String, completion: @escaping () -> Void) {
+                  queue.async {
+                      defer { completion() }
+                      guard factor.isFinite, self.wantsActive, self.session.isRunning, !self.session.isInterrupted,
+                            self.state.isConfigured, !self.state.isBusy, self.pendingPhoto == nil,
+                            self.configurationRestorationError == nil,
+                            let oldInput = self.input, oldInput.device.uniqueID == expectedDeviceID else { return }
+                      do {
+                          var device = oldInput.device
+                          if device.position == .back,
+                             let tele = AVCaptureDevice.default(.builtInTelephotoCamera, for: .video, position: .back) {
+                              let target: AVCaptureDevice
+                              if factor >= 1.995 {
+                                  target = tele
+                              } else {
+                                  guard let wide = self.camera(at: .back) else { throw CameraFailure.unavailable }
+                                  target = wide
+                              }
+                              if target.uniqueID != device.uniqueID {
+                                  let newInput = try AVCaptureDeviceInput(device: target)
+                                  self.session.beginConfiguration()
+                                  self.session.removeInput(oldInput)
+                                  guard self.session.canAddInput(newInput) else {
+                                      if self.session.canAddInput(oldInput) {
+                                          self.session.addInput(oldInput)
+                                          self.input = oldInput
+                                          self.configureOutput(for: oldInput.device)
+                                      } else {
+                                          self.input = nil
+                                          self.state.isRunning = false
+                                      }
+                                      self.session.commitConfiguration()
+                                      throw CameraFailure.connection
+                                  }
+                                  self.session.addInput(newInput)
+                                  self.input = newInput
+                                  self.configureOutput(for: target)
+                                  self.session.commitConfiguration()
+                                  device = target
+                                  self.onDevice?(target)
+                              }
+                          }
+                          let base: CGFloat = device.deviceType == .builtInTelephotoCamera ? 2 : 1
+                          try device.lockForConfiguration()
+                          defer { device.unlockForConfiguration() }
+                          guard let range = self.zoomRange(for: device) else { throw CameraFailure.connection }
+                          let bounded = min(max(factor / base, range.lowerBound), range.upperBound)
+                          let normalized: CGFloat = bounded <= 1.005 ? 1 : (bounded * 100).rounded() / 100
+                          device.videoZoomFactor = min(max(normalized, range.lowerBound), range.upperBound)
+                          self.state.errorMessage = nil
+                          self.state.message = device.deviceType == .builtInTelephotoCamera ? "TELE ready" : "Ready"
+                          self.refreshCapabilities()
+                          self.publish()
+                      } catch {
+                          self.refreshCapabilities()
+                          self.fail("Lens / zoom change failed: \\(error.localizedDescription)")
+                      }
+                  }
+              }''')
+          # Make actual physical lens choice visible, and block the shutter during input reconfiguration.
+          edit('CameraView', '                        Text("\\(zoomText(factor))×")', '''                        Text(factor == 2 && camera.state.hasTelephoto ? "2× T" : "\\(zoomText(factor))×")''')
+          edit('CameraView', '                Text(camera.state.silenceStatus)', '''                Text((camera.state.isTelephoto ? "TELE" : (camera.state.isFrontCamera ? "FRONT" : "WIDE")) + " · " + camera.state.silenceStatus)''')
+          edit('CameraView', '        camera.state.isRunning && !camera.state.isBusy && !camera.pendingSave', '        camera.state.isRunning && !camera.state.isBusy && !camera.pendingSave && !camera.lensChangeInFlight')
+          edit('CameraView', '        camera.state.canSwitchCamera && !camera.state.isBusy && !camera.pendingSave', '        camera.state.canSwitchCamera && !camera.state.isBusy && !camera.pendingSave && !camera.lensChangeInFlight')
+
+          # GPS tagging: use a recent foreground location; never delay the shutter.
+          import plistlib
+          info_path = root / 'Info.plist'
+          info = plistlib.loads(info_path.read_bytes())
+          info['NSLocationWhenInUseUsageDescription'] = '촬영한 사진에 위치 정보를 저장하기 위해 앱을 사용하는 동안 위치에 접근합니다.'
+
+          edit('CameraController', 'import Combine\n', 'import Combine\nimport CoreLocation\n')
+          edit('CameraController', '    private let engine: CameraEngine\n', '''    private let engine: CameraEngine
+              private let locationTracker = PhotoLocationTracker()
+          ''')
+          edit('CameraController', '                self.engine.setActive(true)', '''                self.locationTracker.start()
+                          self.engine.setActive(true)''')
+          edit('CameraController', '''        requestInFlight = false
+                  engine.setActive(false)''', '''        requestInFlight = false
+                  locationTracker.stop()
+                  engine.setActive(false)''')
+          edit('CameraController', '                       fastMode: fastMode)', '''                       fastMode: fastMode, location: locationTracker.snapshot())''')
+          edit('CameraController', 'livePhotoExperimentEnabled: Bool, fastMode: Bool) {', 'livePhotoExperimentEnabled: Bool, fastMode: Bool, location: CLLocation?) {')
+          edit('CameraController', '    private var captureResult: Result<CapturedPhoto, Error>?', '''    private var captureResult: Result<CapturedPhoto, Error>?
+              private var captureLocation: CLLocation?''')
+          edit('CameraController', '            let officialSuppressionSupported = self.output.isShutterSoundSuppressionSupported', '''            self.captureLocation = location
+                      let officialSuppressionSupported = self.output.isShutterSoundSuppressionSupported''')
+          edit('CameraController', '    var callbackTestSummary: String? = nil', '''    var callbackTestSummary: String? = nil
+              var location: CLLocation? = nil''')
+          edit('CameraController', '    private func finishCapture(error: Error?) {', '''    private func finishCapture(error: Error?) {
+                  defer { captureLocation = nil }''')
+          edit('CameraController', '            case .success(let photo):\n                if let summary = photo.livePhotoResultSummary', '''            case .success(var photo):
+                          photo.location = captureLocation
+                          if let summary = photo.livePhotoResultSummary''')
+          edit('CameraController', '            request.creationDate = photo.date', '''            request.creationDate = photo.date
+                      request.location = photo.location''')
+          # Construct and use this tracker on the main thread, where Core Location delivers its callbacks.
+          edit('CameraController', 'private enum CameraFailure: LocalizedError {', '''private final class PhotoLocationTracker: NSObject, CLLocationManagerDelegate {
+              private let manager = CLLocationManager()
+              private var active = false
+              private var requestedPermission = false
+              private var latest: CLLocation?
+
+              override init() {
+                  super.init()
+                  manager.desiredAccuracy = kCLLocationAccuracyBest
+                  manager.distanceFilter = kCLDistanceFilterNone
+                  manager.delegate = self
+              }
+
+              private var authorized: Bool {
+                  manager.authorizationStatus == .authorizedWhenInUse || manager.authorizationStatus == .authorizedAlways
+              }
+
+              func start() {
+                  active = true
+                  if authorized {
+                      manager.startUpdatingLocation()
+                  } else if manager.authorizationStatus == .notDetermined && !requestedPermission {
+                      requestedPermission = true
+                      manager.requestWhenInUseAuthorization()
+                  }
+              }
+
+              func stop() {
+                  active = false
+                  manager.stopUpdatingLocation()
+                  latest = nil
+              }
+
+              func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+                  if active && authorized {
+                      manager.startUpdatingLocation()
+                  } else {
+                      manager.stopUpdatingLocation()
+                      latest = nil
+                  }
+              }
+
+              func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+                  guard active && authorized else { return }
+                  if let fix = locations.last(where: { $0.horizontalAccuracy >= 0 && CLLocationCoordinate2DIsValid($0.coordinate) }),
+                     latest == nil || fix.timestamp >= latest!.timestamp {
+                      latest = fix
+                  }
+              }
+
+              func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+                  if !authorized { latest = nil }
+              }
+
+              func snapshot() -> CLLocation? {
+                  guard active && authorized, let fix = latest,
+                        fix.horizontalAccuracy >= 0,
+                        abs(fix.timestamp.timeIntervalSinceNow) <= 30 else { return nil }
+                  return fix
+              }
+          }
+
+          private enum CameraFailure: LocalizedError {''')
+
+          # The old files are only written after every anchor has passed.
+          for name, path in paths.items():
+              path.write_text(files[name], encoding='utf-8')
+          info_path.write_bytes(plistlib.dumps(info, fmt=plistlib.FMT_XML, sort_keys=False))
+          print('QuietCamera Telephoto + GPS patch applied successfully.')
+          PYTHON
+
+
+      - name: Build app
+        run: |
+          xcodebuild \
+            -project QuietCamera.xcodeproj \
+            -scheme QuietCamera \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            IPHONEOS_DEPLOYMENT_TARGET=18.0 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build
+
+      - name: Create IPA
+        run: |
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/QuietCamera.app Payload/
+          zip -qry QuietCamera-V3-GPS.ipa Payload
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: QuietCamera-V3-GPS-IPA
+          path: QuietCamera-V3-GPS.ipa
